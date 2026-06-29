@@ -644,7 +644,7 @@ def pairs_scanner(universe, start, end, p_thresh) -> list[tuple]:
 			spread = compute_spread(y, x, beta, alpha)
 			half_life = calculate_half_life(spread)
 			
-			if np.isfinite(half_life):
+			if not np.isfinite(half_life):
 				raise RuntimeError("Half life is invalid.")
 			if not (5 < half_life < 60):
 				raise RuntimeError("Half life is not in expected values.")

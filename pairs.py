@@ -4,6 +4,7 @@ import numpy as np
 from statsmodels.tsa.stattools import coint, adfuller
 from statsmodels.api import OLS, add_constant
 import matplotlib.pyplot as plt
+from itertools import combinations
 
 def get_data(pair_y: str, pair_x: str, start: str, end: str) -> pd.DataFrame:
 	"""
@@ -601,43 +602,166 @@ def walk_forward(df, train_size, test_size, step) -> dict:
 		"skipped_folds": skipped_folds,
 	}
 
+def calculate_half_life(spread: pd.Series) -> float:
+	df_hl = pd.DataFrame({
+		"current": spread,
+		"lag": spread.shift(1)
+	}).dropna()
+
+	x = add_constant(df_hl["lag"])
+	y = df_hl["current"]
+	model = OLS(y, x).fit()
+	rho = model.params["lag"]
+
+	if abs(rho) <= 0 or abs(rho) >= 1:
+		return np.nan
+
+	half_life = -np.log(2) / np.log(abs(rho))
+
+	return float(half_life)
+
 def pairs_scanner(universe, start, end, p_thresh) -> list[tuple]:
-	pass
+	results = []
+	for pair_y, pair_x in combinations(universe, 2):
+		try:
+			df = get_data(pair_y=pair_y, pair_x=pair_x, start=start, end=end)
+			y = df["Y"]
+			x = df["X"]
+			adf_test_y = adf_test(y, pair_y)
+			adf_test_x = adf_test(x, pair_x)
+			eg_result = engle_granger(y, x)
+
+			if adf_test_y["stationary"]:
+				raise RuntimeError(f"{pair_y} is stationary.")
+
+			if adf_test_x["stationary"]:
+				raise RuntimeError(f"{pair_x} is stationary.")
+
+			if eg_result["p_value"] >= p_thresh:
+				raise RuntimeError(f"Pairs are not cointegrated.")
+			
+			beta, alpha = hedge_ratio(y, x)
+			spread = compute_spread(y, x, beta, alpha)
+			half_life = calculate_half_life(spread)
+			
+			if np.isfinite(half_life):
+				raise RuntimeError("Half life is invalid.")
+			if not (5 < half_life < 60):
+				raise RuntimeError("Half life is not in expected values.")
+			
+			results.append((pair_y, pair_x, eg_result["p_value"], beta, alpha, half_life))
+
+		except Exception as e:
+			print(f"Skipped {pair_y}/{pair_x}: {e}")
+
+	results.sort(key=lambda row: row[2])
+
+	return results
 
 if __name__ == "__main__":
-	data = get_data("GBPUSD=X", "USDCHF=X", "2024-01-01", "2026-06-26")
+	PAIR_Y = "GBPUSD=X"
+	PAIR_X = "USDCHF=X"
+	START = "2024-01-01"
+	END = "2026-06-26"
 
-	adf_y = adf_test(data['Y'], "GBPUSD")
-	adf_x = adf_test(data['X'], "USDCHF")
-	if adf_x["stationary"]:
-		print(f'{adf_x["name"]} is stationary. Backtest skipped.')
-		raise SystemExit
+	ZSCORE_WINDOW = 20
+	TRANSACTION_COST = 0.001
+
+	TRAIN_SIZE = 252
+	TEST_SIZE = 63
+	STEP = 63
+
+	UNIVERSE = [
+		"EURUSD=X",
+		"GBPUSD=X",
+		"USDCHF=X",
+		"AUDUSD=X",
+		"NZDUSD=X",
+		"USDCAD=X",
+		"EURGBP=X",
+		"EURCHF=X",
+		"EURAUD=X",
+		"AUDNZD=X",
+		"GBPCHF=X",
+		"CADCHF=X",
+	]
+
+	print("-----Loading Data-----")
+	data = get_data(PAIR_Y, PAIR_X, START, END)
+
+	print("-----Statistical Tests-----")
+	adf_y = adf_test(data["Y"], PAIR_Y)
+	adf_x = adf_test(data["X"], PAIR_X)
+
 	if adf_y["stationary"]:
-		print(f'{adf_y["name"]} is stationary. Backtest skipped.')
+		print(f'{adf_y["name"]} is stationary. Tests skipped.')
 		raise SystemExit
 
-	eg = engle_granger(data['Y'], data['X'])
+	if adf_x["stationary"]:
+		print(f'{adf_x["name"]} is stationary. Tests skipped.')
+		raise SystemExit
+
+	eg = engle_granger(data["Y"], data["X"])
+
 	if not eg["cointegrated"]:
 		print("Pair is not cointegrated. Tests skipped.")
 		raise SystemExit
 
+	print(f'ADF {PAIR_Y} p-value: {adf_y["p_value"]:.4f}')
+	print(f'ADF {PAIR_X} p-value: {adf_x["p_value"]:.4f}')
+	print(f'Engle-Granger p-value: {eg["p_value"]:.4f}')
+
+	print("-----Building Strategy-----")
 	beta, alpha = hedge_ratio(data["Y"], data["X"])
 	spread = compute_spread(data["Y"], data["X"], beta, alpha)
-	zscore = compute_zscore(spread, 20)
+	zscore = compute_zscore(spread, ZSCORE_WINDOW)
+	signals = generate_signals(zscore)
 
-	signals = generate_signals(zscore=zscore)
+	backtest_results = backtest(
+		data,
+		signals,
+		beta,
+		cost=TRANSACTION_COST
+	)
 
-	backtest_results = backtest(data, signals, beta, cost=0.001)
+	walk_forward_results = walk_forward(
+		data,
+		train_size=TRAIN_SIZE,
+		test_size=TEST_SIZE,
+		step=STEP
+	)
 
-	walk_forward_results = walk_forward(data, train_size=252, test_size=63, step=63)
 	print("-----Backtest Results-----")
-	print(f'Total return: {backtest_results["total_return"]*100}%\nMax drawdown: {backtest_results["max_drawdown"]}\nN trades: {backtest_results["n_trades"]}\nSharpe ratio: {backtest_results["sharpe_ratio"]}')
-	
+	print(f'Total return: {backtest_results["total_return"]:.2%}')
+	print(f'Max drawdown: {backtest_results["max_drawdown"]:.2%}')
+	print(f'N trades: {backtest_results["n_trades"]}')
+	print(f'Sharpe ratio: {backtest_results["sharpe_ratio"]:.4f}')
+
 	plot_strategy(data, spread, zscore, signals, backtest_results)
 
 	print("-----Walk Forward Results-----")
-	print(f'WF Combined Return: {walk_forward_results["combined_total_return"] * 100}%')
-	print(f'WF Mean Fold Return: {walk_forward_results["mean_total_return"] * 100}%')
-	print(f'WF Mean Sharpe: {walk_forward_results["mean_sharpe"]}')
+	print(f'WF Combined Return: {walk_forward_results["combined_total_return"]:.2%}')
+	print(f'WF Mean Fold Return: {walk_forward_results["mean_total_return"]:.2%}')
+	print(f'WF Mean Sharpe: {walk_forward_results["mean_sharpe"]:.4f}')
 	print(f'WF Folds: {walk_forward_results["n_folds"]}')
 	print(f'WF Skipped: {walk_forward_results["skipped_folds"]}')
+
+	print("-----Pairs Scanner Results-----")
+	scanner_results = pairs_scanner(
+		UNIVERSE,
+		start=START,
+		end=END,
+		p_thresh=0.05
+	)
+
+	if not scanner_results:
+		print("No eligible pairs found.")
+	else:
+		for pair_y, pair_x, p_value, beta, alpha, half_life in scanner_results:
+			print(
+				f"{pair_y}/{pair_x} | "
+				f"p-value: {p_value:.4f} | "
+				f"beta: {beta:.4f} | "
+				f"alpha: {alpha:.4f} | "
+				f"half-life: {half_life:.2f}"
+			)

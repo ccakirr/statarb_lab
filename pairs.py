@@ -331,12 +331,18 @@ def backtest(df: pd.DataFrame, signals: pd.Series, beta, cost=0.0001) -> dict:
 	previous_signal = signals.shift(1).fillna(0)
 	entry_events = (previous_signal == 0) & (signals != 0)
 	n_trades = int(entry_events.sum())
+	return_std = daily_return.std()
+
+	if return_std == 0 or np.isnan(return_std):
+		sharpe_ratio = 0
+	else:
+		sharpe_ratio = daily_return.mean() / return_std * np.sqrt(252)
 
 	return {
 		"daily_returns": daily_return,
 		"cumulative": cumulative,
 		"total_return": cumulative.iloc[-1] - 1,
-		"sharpe_ratio": daily_return.mean() / daily_return.std() * np.sqrt(252),
+		"sharpe_ratio": sharpe_ratio,
 		"max_drawdown": max_drawdown,
 		"n_trades": n_trades,
 	}
@@ -412,6 +418,7 @@ def plot_strategy(df, spread, zscore, signals, results):
 	axes[0].legend()
 
 	axes[1].plot(spread.index, spread)
+	axes[1].axhline(spread.mean(), linestyle="--", label="Spread Mean")
 	axes[1].scatter(
 		spread.index[long_entries],
 		spread[long_entries],
@@ -457,16 +464,145 @@ def plot_strategy(df, spread, zscore, signals, results):
 	axes[2].axhline(0.5, linestyle=":")
 	axes[2].axhline(-0.5, linestyle=":")
 	axes[2].axhline(0)
+	axes[2].axhspan(2, zscore.max(), alpha=0.1, label="Short Entry Zone")
+	axes[2].axhspan(zscore.min(), -2, alpha=0.1, label="Long Entry Zone")
+	axes[2].axhspan(-0.5, 0.5, alpha=0.1, label="Exit Zone")
 	axes[2].set_title("Z-Score")
 	axes[2].legend()
 
 	axes[3].plot(results["cumulative"].index, results["cumulative"])
 	axes[3].axhline(1, linestyle="--")
-	axes[3].set_title("Cumulative Returns")
+	axes[3].set_title(
+	f'Cumulative Returns | Sharpe: {results["sharpe_ratio"]:.2f} | '
+	f'Max DD: {results["max_drawdown"]:.2%} | Trades: {results["n_trades"]}'
+)
 
 	plt.tight_layout()
-	plt.savefig("statarb_report.png")
+	plt.savefig("pairs_result.png")
 	plt.show()
+
+def walk_forward(df, train_size, test_size, step) -> dict:
+	"""
+		Performs walk-forward validation for the pairs trading strategy.
+
+		The function splits the price data into rolling train/test windows. For each
+		fold, it fits the hedge ratio only on the training window, computes spread
+		statistics only from the training spread, and applies those frozen parameters
+		to the following out-of-sample test window.
+
+		Each fold is skipped if the training data does not satisfy the statistical
+		requirements for pairs trading: raw series should be non-stationary, the pair
+		should be cointegrated, and the training spread should be stationary.
+
+		Parameters:
+			df (pd.DataFrame): Price DataFrame containing "Y" and "X" columns.
+			train_size (int): Number of observations used for each training window.
+			test_size (int): Number of observations used for each test window.
+			step (int): Number of observations to move the window forward after each fold.
+
+		Returns:
+			dict: Walk-forward validation results containing:
+				- "daily_returns": Combined out-of-sample daily returns.
+				- "combined_total_return": Total return of the combined out-of-sample curve.
+				- "cumulative": Combined out-of-sample cumulative return curve.
+				- "mean_total_return": Average total return across valid folds.
+				- "mean_sharpe": Average Sharpe ratio across valid folds.
+				- "n_folds": Number of valid traded folds.
+				- "fold_results": List of individual fold backtest result dictionaries.
+				- "skipped_folds": Number of folds skipped due to invalid statistical conditions.
+
+		Notes:
+			This function is designed to reduce in-sample bias. No hedge ratio or spread
+			statistics are estimated from the test window before generating test signals.
+	"""
+	start = 0
+	backtest_folds = []
+	skipped_folds = 0
+
+	while start + train_size + test_size <= len(df):
+		train_start = start
+		train_end = start + train_size
+
+		train_df = df.iloc[train_start: train_end]
+		test_df = df.iloc[train_end: (train_end + test_size)]
+
+		x = train_df["X"]
+		x_with_constant = add_constant(x)
+		y = train_df["Y"]
+
+		adf_result_y = adf_test(y,"train_Y")
+		adf_result_x = adf_test(x, "train_X")
+		eg_result = engle_granger(y, x)
+
+		if adf_result_y["stationary"]:
+			start += step
+			skipped_folds += 1
+			continue
+
+		if adf_result_x["stationary"]:
+			start += step
+			skipped_folds += 1
+			continue
+
+		if not eg_result["cointegrated"]:
+			start += step
+			skipped_folds += 1
+			continue
+
+		model = OLS(y, x_with_constant).fit()
+		alpha = model.params['const']
+		beta = model.params['X']
+
+		train_spread = train_df["Y"] - beta * train_df["X"] - alpha
+		train_spread_adf = adf_test(train_spread, "train_spread")
+
+		if not train_spread_adf["stationary"]:
+			start += step
+			skipped_folds += 1
+			continue
+
+		train_spread_mean = train_spread.mean()
+		train_spread_std = train_spread.std()
+		if train_spread_std == 0:
+			start += step
+			skipped_folds += 1
+			continue
+
+		test_spread = test_df["Y"] - beta * test_df["X"] - alpha
+
+		test_zscore = (test_spread - train_spread_mean) / train_spread_std
+
+		test_signals = generate_signals(test_zscore)
+
+		backtest_folds.append(backtest(test_df, test_signals, beta))
+
+		start += step
+	
+	if not backtest_folds:
+		print("Unexpected error in walk forward test. Folds returned empty.")
+		raise SystemExit
+
+	combined_daily_returns = pd.concat(
+	[fold["daily_returns"] for fold in backtest_folds]
+	).sort_index()
+
+	combined_cumulative = (1 + combined_daily_returns).cumprod()
+	mean_total_return = np.mean([fold["total_return"] for fold in backtest_folds])
+	mean_sharpe = np.mean([fold["sharpe_ratio"] for fold in backtest_folds])
+
+	return {
+		"daily_returns": combined_daily_returns,
+		"combined_total_return": combined_cumulative.iloc[-1] - 1,
+		"cumulative": combined_cumulative,
+		"mean_total_return": mean_total_return,
+		"mean_sharpe": mean_sharpe,
+		"n_folds": len(backtest_folds),
+		"fold_results": backtest_folds,
+		"skipped_folds": skipped_folds,
+	}
+
+def pairs_scanner(universe, start, end, p_thresh) -> list[tuple]:
+	pass
 
 if __name__ == "__main__":
 	data = get_data("GBPUSD=X", "USDCHF=X", "2024-01-01", "2026-06-26")
@@ -482,7 +618,7 @@ if __name__ == "__main__":
 
 	eg = engle_granger(data['Y'], data['X'])
 	if not eg["cointegrated"]:
-		print("Pair is not cointegrated. Backtest skipped.")
+		print("Pair is not cointegrated. Tests skipped.")
 		raise SystemExit
 
 	beta, alpha = hedge_ratio(data["Y"], data["X"])
@@ -491,7 +627,17 @@ if __name__ == "__main__":
 
 	signals = generate_signals(zscore=zscore)
 
-	results = backtest(data, signals, beta, cost=0.001)
+	backtest_results = backtest(data, signals, beta, cost=0.001)
 
-	print(f'Total return: {results["total_return"]*100}%\nMax drawdown: {results["max_drawdown"]}\nN trades: {results["n_trades"]}\nSharpe ratio: {results["sharpe_ratio"]}')
-	plot_strategy(data, spread, zscore, signals, results)
+	walk_forward_results = walk_forward(data, train_size=252, test_size=63, step=63)
+	print("-----Backtest Results-----")
+	print(f'Total return: {backtest_results["total_return"]*100}%\nMax drawdown: {backtest_results["max_drawdown"]}\nN trades: {backtest_results["n_trades"]}\nSharpe ratio: {backtest_results["sharpe_ratio"]}')
+	
+	plot_strategy(data, spread, zscore, signals, backtest_results)
+
+	print("-----Walk Forward Results-----")
+	print(f'WF Combined Return: {walk_forward_results["combined_total_return"] * 100}%')
+	print(f'WF Mean Fold Return: {walk_forward_results["mean_total_return"] * 100}%')
+	print(f'WF Mean Sharpe: {walk_forward_results["mean_sharpe"]}')
+	print(f'WF Folds: {walk_forward_results["n_folds"]}')
+	print(f'WF Skipped: {walk_forward_results["skipped_folds"]}')

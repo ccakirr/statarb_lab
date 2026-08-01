@@ -1,164 +1,229 @@
 # Statistical Arbitrage Pairs Trading Lab
 
-This project implements a statistical arbitrage pairs trading strategy for forex pairs using cointegration, hedge ratio estimation, spread normalization, signal generation, backtesting, walk-forward validation, and pair scanning.
+A cointegration-based statistical arbitrage research pipeline for FX pairs on
+15-minute bars.
 
-The main objective is to test whether two non-stationary price series have a stable long-term relationship and whether deviations from that relationship can be traded using a mean-reversion strategy.
+The pipeline scans a large FX universe over a training period, keeps only the
+directed pairs that satisfy strict statistical conditions, freezes the fitted
+hedge parameters, and then evaluates those pairs on a separate out-of-sample
+test period.
 
-## Features
+The central question the project answers is whether a long-term relationship
+found in the training window survives untouched in a later window, and whether
+deviations from that relationship remain tradable after transaction costs.
 
-* Download daily forex price data with `yfinance`
-* Validate raw price series using the Augmented Dickey-Fuller test
-* Test pair cointegration using the Engle-Granger method
-* Estimate hedge ratio and intercept with OLS regression
-* Compute residual spread
-* Calculate rolling z-score without look-ahead bias
-* Generate long/short/flat trading signals
-* Backtest the spread strategy with transaction costs
-* Compute performance metrics:
+## Design
 
-  * Total return
-  * Sharpe ratio
-  * Maximum drawdown
-  * Number of trades
-* Generate a four-panel strategy report
-* Run walk-forward validation
-* Scan a forex universe for statistically valid pairs
-* Filter scanner results by AR(1) half-life
-
-## Methodology
-
-The strategy is based on the following statistical workflow:
-
-1. Load two forex price series as `Y` and `X`.
-2. Check that both raw price series are non-stationary using the ADF test.
-3. Test whether the two series are cointegrated using the Engle-Granger test.
-4. Estimate the hedge ratio with OLS:
+The project is split into a research pipeline (`main.py`) and reusable
+components under `statarb_lab/`:
 
 ```text
-Y = alpha + beta * X + residual
+statarb_lab/
+├── main.py                  End-to-end train/test pipeline
+├── data/
+│   ├── loader.py            PairDataLoader — downloads and aligns Y and X
+│   └── spread_feed.py       SpreadFeed — replays a pre-computed spread
+├── stats/
+│   ├── cointegration.py     CointegrationTester — ADF and Engle-Granger
+│   └── hedge.py             HedgeRatioEstimator — OLS alpha, beta, R-squared
+├── signal/
+│   └── spread.py            SpreadCalculator and ZScoreSignal
+├── strategy/
+│   └── pairs.py             PairsStrategy — event-driven z-score strategy
+└── report/
+    └── visualizer.py        PairsVisualizer — four-panel PNG report
 ```
 
-5. Compute the residual spread:
+`PairsStrategy` is a subclass of `backtest_engine.strategy.base.Strategy` and
+consumes market events through the `backtest_engine` event queue. `SpreadFeed`
+duck-types the engine's data feed so the spread can be replayed as a single
+synthetic instrument, which keeps all pairs-specific logic upstream of the
+engine.
+
+## Pipeline
+
+`main.py` runs four stages.
+
+### 1. Training panel download
+
+Every ticker in `PAIR_GROUPS` is downloaded for the training window. Requests
+are issued in chunks of `DOWNLOAD_CHUNK_SIZE` tickers with a delay between
+chunks to reduce Yahoo rate-limit pressure. Each request covers a range shorter
+than 40 days, which is the limit Yahoo enforces for intraday history. Tickers
+that return nothing are reported and dropped.
+
+### 2. Training scan
+
+Every unordered ticker combination is tested in both directions, since the
+regression is not symmetric. A direction is accepted only if:
+
+1. Both raw price series are non-stationary (ADF).
+2. The Engle-Granger p-value is below `COINTEGRATION_THRESHOLD`.
+3. The OLS R-squared is at least `MIN_R_SQUARED`.
+4. The training spread is stationary (ADF).
+
+Accepted directions are written to `statarb_training_scan.csv`, sorted by
+cointegration p-value and then by R-squared.
+
+### 3. Out-of-sample backtest
+
+For each surviving direction the training checks are re-run on the pair's own
+aligned data, then `alpha` and `beta` are fitted **only** on the training
+window. The test spread is computed with those frozen parameters:
 
 ```text
-spread = Y - beta * X - alpha
+Y     = alpha + beta * X + residual        (fitted on train)
+spread = Y - beta * X - alpha              (applied to test)
 ```
 
-6. Confirm that the spread is stationary.
-7. Convert the spread into a rolling z-score.
-8. Generate trading signals:
+The spread is streamed through `SpreadFeed` into `PairsStrategy`, which emits
+signals from the rolling z-score:
 
-   * `z < -2`: long spread
-   * `z > 2`: short spread
-   * `-0.5 < z < 0.5`: close position
-9. Backtest the strategy using shifted signals to avoid look-ahead bias.
+* `z < -ENTRY`: long spread
+* `z > +ENTRY`: short spread
+* `abs(z) < EXIT`: close position
 
-Signals are shifted by one period before being applied to returns. This means a signal generated at time `t` is only traded from time `t+1`.
+While a position is open, opposite entry signals are ignored; only the exit
+threshold is checked. Warm-up bars come from the tail of the training spread,
+so no position is ever opened inside the training window.
 
-## Walk-Forward Validation
+### 4. Ranking and report
 
-The walk-forward validation splits the dataset into rolling train/test windows.
+Results for all pairs are written to `statarb_oos_results.csv`, ranked by
+Sharpe and then total return. A four-panel PNG report is produced for the
+top-ranked pair as `statarb_best_oos.png`.
 
-For each fold:
+## Execution and cost model
 
-1. The hedge ratio is estimated only on the training window.
-2. Spread mean and standard deviation are learned only from the training spread.
-3. The test window is traded using frozen training parameters.
-4. Folds are skipped if the training data does not satisfy the statistical requirements.
+Look-ahead bias is avoided at two levels. `SpreadFeed.get_latest_bars` never
+exposes bars beyond the cursor, and the target position is shifted by one bar
+before it is applied to returns, so a decision taken on the close of bar `t`
+is only traded from bar `t+1`.
 
-This provides a more realistic out-of-sample validation compared to a full-sample backtest.
-
-## Pairs Scanner
-
-The pair scanner tests all pair combinations inside a given forex universe.
-
-For each pair, it applies:
-
-1. ADF tests on raw price series
-2. Engle-Granger cointegration test
-3. OLS hedge ratio estimation
-4. Spread stationarity check
-5. AR(1) half-life calculation
-6. Half-life filter:
+Returns are computed from the actual price changes of both legs rather than
+from the spread level:
 
 ```text
-5 < half_life < 60
+spread_pnl     = delta_Y - beta * delta_X
+gross_notional = abs(Y_prev) + abs(beta * X_prev)
+return         = spread_pnl / gross_notional
 ```
 
-Valid pairs are sorted by cointegration p-value.
+Normalizing by gross notional prevents large hedge ratios from producing
+artificial leverage.
+
+Transaction costs are charged on gross-notional turnover at `TRANSACTION_COST`
+per unit of turnover (`0.0001` = 1 basis point). Any position still open on the
+final test bar is charged a closing cost and treated as closed for the trade
+log.
+
+## Metrics
+
+For each pair the pipeline reports:
+
+* Final equity, net PnL, and total return
+* Annualized Sharpe ratio (scaled by `PERIODS_PER_YEAR = 252 * 96`)
+* Maximum drawdown, measured from initial capital
+* Number of round-trip trades, win rate, and average trade return
+* Profit factor and time-in-market exposure
+* Estimated transaction cost in cash terms
+* Training cointegration p-value, and training and test spread ADF p-values
+
+The test spread ADF p-value is recorded but never used as a filter, so it can
+be read as an honest diagnostic of whether the relationship held up
+out-of-sample.
+
+## Configuration
+
+All parameters live at the top of `main.py`:
+
+| Constant | Default | Meaning |
+| --- | --- | --- |
+| `WINDOW` | `96` | Rolling z-score window in bars |
+| `ENTRY` | `2.0` | Entry threshold in standard deviations |
+| `EXIT` | `0.5` | Exit threshold in standard deviations |
+| `INITIAL_CAPITAL` | `100_000.0` | Starting equity |
+| `TRANSACTION_COST` | `0.0001` | Cost per unit of gross-notional turnover |
+| `PERIODS_PER_YEAR` | `252 * 96` | Bars per year for Sharpe annualization |
+| `INTERVAL` | `"15m"` | Bar interval |
+| `TRAIN_START` / `TRAIN_END` | `2026-06-03` / `2026-07-01` | Training window |
+| `TEST_START` / `TEST_END` | `2026-07-01` / `2026-08-01` | Test window |
+| `COINTEGRATION_THRESHOLD` | `0.05` | Maximum Engle-Granger p-value |
+| `MIN_R_SQUARED` | `0.80` | Minimum training R-squared |
+| `DOWNLOAD_CHUNK_SIZE` | `8` | Tickers per Yahoo request |
+| `REQUEST_DELAY_SECONDS` | `0.25` | Delay between requests |
+
+The universe is defined in `PAIR_GROUPS`, keyed by quote currency: USD, JPY,
+CHF, CAD, AUD, NZD, SGD, NOK, SEK, PLN, TRY, ZAR, and MXN. Tickers Yahoo does
+not serve are dropped automatically during the download stage.
+
+Because both windows must stay under Yahoo's 40-day intraday limit and 15-minute
+history is only retained for roughly 60 days, the training and test dates need
+to be moved forward as time passes.
 
 ## Installation
-
-Clone the repository and install the required Python packages:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Usage
-
-Run the main script:
+The pipeline also imports `backtest_engine`, a sibling project in the same
+workspace whose package lives one level down at `backtest_engine/backtest_engine`.
+Either install it once in editable mode:
 
 ```bash
-python pairs.py
+pip install -e ../backtest_engine
 ```
 
-The script will:
+or put it on the path when running.
 
-1. Download forex price data
-2. Run stationarity and cointegration tests
-3. Build the pairs trading strategy
-4. Run the backtest
-5. Run walk-forward validation
-6. Run the pairs scanner
-7. Save the strategy plot
+## Usage
 
-## Example Output
+Run from the workspace root, the directory that contains both `statarb_lab` and
+`backtest_engine`:
 
-```text
------Backtest Results-----
-Total return: 1.46%
-Max drawdown: -3.99%
-N trades: 30
-Sharpe ratio: 0.1577
-
------Walk Forward Results-----
-WF Combined Return: 3.55%
-WF Mean Fold Return: 1.17%
-WF Mean Sharpe: 1.3610
-WF Folds: 3
-WF Skipped: 3
+```bash
+PYTHONPATH=backtest_engine python -m statarb_lab.main
 ```
 
-## Plot Output
+If `backtest_engine` is installed, the plain form is enough:
 
-The strategy creates a four-panel visual report:
-
-1. Normalized prices of both assets
-2. Residual spread
-3. Z-score with entry and exit zones
-4. Cumulative strategy returns
-
-The plot is saved as:
-
-```text
-pairs_result.png
+```bash
+python -m statarb_lab.main
 ```
+
+The universe is 121 tickers across 13 quote-currency groups, so the training
+scan tests several thousand directed combinations and the full run takes a
+while. Progress is printed per download chunk and per accepted pair.
+
+## Output files
+
+| File | Contents |
+| --- | --- |
+| `statarb_training_scan.csv` | Directions that passed the training filters |
+| `statarb_oos_results.csv` | Full out-of-sample results, including skips |
+| `statarb_best_oos.png` | Four-panel report for the best-ranked pair |
+
+The PNG report contains normalized prices for both legs, the residual spread
+with its mean, the z-score with shaded entry zones and threshold lines, and the
+equity curve.
 
 ## Limitations
 
-This project is a simplified research backtest. It does not model all real-world trading conditions.
+This is a research backtest and does not model all real trading conditions.
 
-Current limitations include:
-
-* No bid/ask spread modeling
-* No slippage modeling
-* No leverage or margin modeling
-* No realistic FX order execution
-* No live trading integration
-* Simplified spread-level return calculation
-* Historical statistical relationships may break in future market regimes
+* No bid/ask spread modeling, which matters most for the exotic quote groups
+* No slippage or partial fill modeling
+* No leverage, margin, or funding cost modeling
+* No portfolio-level allocation across simultaneously valid pairs
+* Cost is a flat per-turnover rate rather than a per-instrument estimate
+* Scanning many directed pairs invites multiple-testing bias; a low
+  cointegration p-value in one window is weak evidence on its own
+* Hedge parameters are fitted once and never refreshed inside the test window
+* Statistical relationships can break in future market regimes
 
 ## Disclaimer
 
-This project is for educational and research purposes only. It is not financial advice and should not be used as a live trading system without further validation, risk management, and execution modeling.
+This project is for educational and research purposes only. It is not financial
+advice and should not be used as a live trading system without further
+validation, risk management, and execution modeling.
